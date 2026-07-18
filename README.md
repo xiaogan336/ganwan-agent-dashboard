@@ -5,9 +5,9 @@ An Obsidian desktop dashboard for local knowledge workflows and Codex usage. It 
 ## Install with BRAT
 
 1. Install and enable **BRAT** from Obsidian Community Plugins.
-2. Run `BRAT: Add a beta plugin for testing` from the command palette.
-3. Enter `xiaogan336/ganwan-agent-dashboard`.
-4. Enable **Ganwan agent dashboard** in Community Plugins.
+2. Open `obsidian://brat?plugin=xiaogan336/ganwan-agent-dashboard`, or run `BRAT: Add a beta plugin for testing` from the command palette.
+3. If using the command, enter `xiaogan336/ganwan-agent-dashboard`.
+4. Enable **Ganwan agent dashboard** in Community Plugins, then enable BRAT's startup update check.
 
 BRAT checks GitHub releases and can install future versions without manually copying plugin files.
 

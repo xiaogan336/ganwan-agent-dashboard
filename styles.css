@@ -1320,7 +1320,7 @@
 
 .ganwan-dashboard-detail-table {
   width: 100%;
-  min-width: 900px;
+  min-width: 1180px;
   border-collapse: collapse;
   table-layout: fixed;
   color: var(--gd-muted);
@@ -1363,11 +1363,16 @@
 
 .ganwan-dashboard-detail-table:not(.ganwan-dashboard-drill-table) th:nth-child(3),
 .ganwan-dashboard-detail-table:not(.ganwan-dashboard-drill-table) td:nth-child(3) {
-  width: 260px;
+  width: 190px;
 }
 
 .ganwan-dashboard-detail-table:not(.ganwan-dashboard-drill-table) th:nth-child(4),
 .ganwan-dashboard-detail-table:not(.ganwan-dashboard-drill-table) td:nth-child(4) {
+  width: 220px;
+}
+
+.ganwan-dashboard-detail-table:not(.ganwan-dashboard-drill-table) th:nth-child(5),
+.ganwan-dashboard-detail-table:not(.ganwan-dashboard-drill-table) td:nth-child(5) {
   width: 260px;
 }
 
@@ -1488,14 +1493,26 @@
 }
 
 .ganwan-dashboard-detail-path,
+.ganwan-dashboard-detail-thread,
 .ganwan-dashboard-detail-abstract {
   color: var(--gd-dim);
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+.ganwan-dashboard-detail-thread,
 .ganwan-dashboard-detail-path {
   white-space: nowrap;
+}
+
+.ganwan-dashboard-detail-thread {
+  color: var(--gd-blue);
+  font-weight: 800;
+}
+
+.ganwan-dashboard-detail-thread.is-unconfirmed {
+  color: var(--gd-dim);
+  font-weight: 700;
 }
 
 .ganwan-dashboard-detail-abstract {

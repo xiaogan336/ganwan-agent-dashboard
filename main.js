@@ -23,6 +23,7 @@ const CODEX_QUOTA_AUTO_REFRESH_MS = 3 * 60 * 1_000;
 const CODEX_QUOTA_CACHE_TTL_MS = 60 * 1_000;
 const CODEX_RPC_TIMEOUT_MS = 5_000;
 const CODEX_RATE_LIMIT_STALE_MS = 30 * 60 * 1_000;
+const CODEX_FILE_ATTRIBUTION_TOLERANCE_MS = 30 * 1_000;
 const DASHBOARD_MODEL_CACHE_TTL_MS = 30_000;
 const LIVE_DASHBOARD_REFRESH_DEBOUNCE_MS = 1_500;
 const DASHBOARD_SNAPSHOT_AUTO_REFRESH_AGE_MS = 30 * 60 * 1_000;
@@ -948,8 +949,8 @@ class GanwanDateDetailModal extends Modal {
     this.searchInputEl = searchWrap.createEl("input", {
       attr: {
         type: "search",
-        placeholder: "文件名 / 路径 / 摘要",
-        "aria-label": "搜索文件名、路径或摘要",
+        placeholder: "线程 / 文件名 / 路径 / 摘要",
+        "aria-label": "搜索线程、文件名、路径或摘要",
       },
     });
 
@@ -1069,7 +1070,7 @@ class GanwanDateDetailModal extends Modal {
     const table = this.tableEl.createEl("table", { cls: "ganwan-dashboard-detail-table" });
     const thead = table.createEl("thead");
     const headRow = thead.createEl("tr");
-    ["时间", "类型", "文件名", "路径", "摘要"].forEach((label) => headRow.createEl("th", { text: label }));
+    ["时间", "类型", "线程", "文件名", "路径", "摘要"].forEach((label) => headRow.createEl("th", { text: label }));
 
     const tbody = table.createEl("tbody");
     rows.forEach((item) => {
@@ -1079,6 +1080,11 @@ class GanwanDateDetailModal extends Modal {
       typeCell.createSpan({
         cls: `ganwan-dashboard-detail-type ${item.type === "created" ? "is-created" : "is-updated"}`,
         text: item.type === "created" ? "新建" : "更新",
+      });
+      row.createEl("td", {
+        cls: `ganwan-dashboard-detail-thread${!item.thread || item.thread === "--" ? " is-unconfirmed" : ""}`,
+        text: item.thread || "--",
+        attr: { title: item.thread && item.thread !== "--" ? item.thread : "未发现可确认的 Codex 修改记录" },
       });
       const nameCell = row.createEl("td");
       nameCell.createEl("button", {
@@ -1104,7 +1110,7 @@ class GanwanDateDetailModal extends Modal {
 
   matchesQuery(item, query) {
     if (!query) return true;
-    return [item.name, item.path, item.parent, item.summary]
+    return [item.thread, item.name, item.path, item.parent, item.summary]
       .some((value) => String(value || "").toLowerCase().includes(query));
   }
 }
@@ -1714,10 +1720,28 @@ module.exports = class GanwanAgentDashboardPlugin extends Plugin {
 
   async loadDateFileDetails(date) {
     const overview = this.getDateFileOverview(date);
-    const created = await mapLimit(overview.created, 6, async (item) => this.withFileSummary(item));
-    const updated = await mapLimit(overview.updated, 6, async (item) => this.withFileSummary(item));
+    const threads = this.getConfirmedThreadNames(date, overview.all);
+    const withThread = (item) => Object.assign({}, item, {
+      thread: threads.get(dateFileMetaKey(item)) || "--",
+    });
+    const created = await mapLimit(overview.created, 6, async (item) => this.withFileSummary(withThread(item)));
+    const updated = await mapLimit(overview.updated, 6, async (item) => this.withFileSummary(withThread(item)));
     const all = created.concat(updated).sort(sortDateFileMeta);
     return Object.assign({}, overview, { created, updated, all, total: all.length });
+  }
+
+  getConfirmedThreadNames(date, items) {
+    if (!Platform.isDesktopApp || !items.length) return new Map();
+    const vaultRoot = this.app.vault.adapter?.getBasePath?.() || this.app.vault.adapter?.basePath || "";
+    if (!vaultRoot) return new Map();
+    const sessionsRoot = resolveCodexSessionsRoot(this.settings.codexSessionsRoot);
+    return collectConfirmedThreadAttributions(
+      sessionsRoot,
+      date,
+      items,
+      vaultRoot,
+      this.codexFileUsageCache
+    );
   }
 
   async withFileSummary(item) {
@@ -1998,6 +2022,10 @@ function toDateFileMeta(file, type, timestampMs) {
   };
 }
 
+function dateFileMetaKey(item) {
+  return `${item.type}|${item.path}|${item.timestampMs}`;
+}
+
 function sortDateFileMeta(a, b) {
   return (b.timestampMs || 0) - (a.timestampMs || 0) || String(a.path || "").localeCompare(String(b.path || ""));
 }
@@ -2276,13 +2304,133 @@ function codexDateFromPath(filePath) {
   return match ? `${match[1]}-${match[2]}-${match[3]}` : null;
 }
 
+function collectConfirmedThreadAttributions(root, date, items, vaultRoot, fileCache = null) {
+  const result = new Map();
+  const selectedDate = parseLocalDate(date);
+  if (!selectedDate || !fs.existsSync(root)) return result;
+  const dayStart = selectedDate.getTime();
+  const dayEnd = addDays(selectedDate, 1).getTime();
+  const attributionDays = [
+    formatDate(addDays(selectedDate, -1)),
+    date,
+    formatDate(addDays(selectedDate, 1)),
+  ];
+  const files = fileCache?.size ? [...fileCache.keys()] : walkCodexJsonl(root);
+  const changesByFile = new Map();
+
+  for (const filePath of files) {
+    let stat;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      continue;
+    }
+    const sessionDate = codexDateFromPath(filePath);
+    if (sessionDate && sessionDate > date) continue;
+    if (stat.mtimeMs < dayStart - CODEX_FILE_ATTRIBUTION_TOLERANCE_MS) continue;
+    const parsed = parseCachedCodexSessionFile(filePath, stat, fileCache);
+    const relevantChanges = parsed.fileChangesByDay
+      ? attributionDays.flatMap((day) => parsed.fileChangesByDay.get(day) || [])
+      : parsed.fileChanges || [];
+    for (const change of relevantChanges) {
+      if (
+        change.timestampMs < dayStart - CODEX_FILE_ATTRIBUTION_TOLERANCE_MS
+        || change.timestampMs >= dayEnd + CODEX_FILE_ATTRIBUTION_TOLERANCE_MS
+      ) {
+        continue;
+      }
+      const key = `${change.type}|${path.normalize(change.filePath)}`;
+      if (!changesByFile.has(key)) changesByFile.set(key, []);
+      changesByFile.get(key).push(change);
+    }
+  }
+
+  const threadNames = readCodexThreadNames(path.join(path.dirname(root), "session_index.jsonl"));
+  for (const item of items) {
+    const absolutePath = path.normalize(path.resolve(vaultRoot, item.path));
+    const candidates = changesByFile.get(`${item.type}|${absolutePath}`) || [];
+    result.set(
+      dateFileMetaKey(item),
+      matchConfirmedThread(item, candidates, threadNames, vaultRoot)
+    );
+  }
+  return result;
+}
+
+function readCodexThreadNames(indexPath) {
+  try {
+    return parseCodexThreadIndex(fs.readFileSync(indexPath, "utf8"));
+  } catch {
+    return new Map();
+  }
+}
+
+function parseCodexThreadIndex(text) {
+  const names = new Map();
+  const updatedAt = new Map();
+  for (const line of String(text || "").split("\n")) {
+    if (!line.trim()) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const id = String(entry.id || "").trim();
+    const name = String(entry.thread_name || "").trim();
+    if (!id || !name) continue;
+    const timestampMs = Date.parse(entry.updated_at || "");
+    const comparableTime = Number.isFinite(timestampMs) ? timestampMs : 0;
+    if (!updatedAt.has(id) || comparableTime >= updatedAt.get(id)) {
+      names.set(id, name);
+      updatedAt.set(id, comparableTime);
+    }
+  }
+  return names;
+}
+
+function matchConfirmedThread(
+  item,
+  fileChanges,
+  threadNames,
+  vaultRoot,
+  toleranceMs = CODEX_FILE_ATTRIBUTION_TOLERANCE_MS
+) {
+  const itemPath = path.normalize(path.resolve(vaultRoot, item.path));
+  const candidates = fileChanges
+    .filter((change) => (
+      path.isAbsolute(change.filePath)
+      && path.normalize(change.filePath) === itemPath
+      && change.type === item.type
+      && Math.abs(change.timestampMs - item.timestampMs) <= toleranceMs
+      && threadNames.has(change.threadId)
+    ))
+    .map((change) => ({
+      change,
+      distance: Math.abs(change.timestampMs - item.timestampMs),
+    }))
+    .sort((a, b) => a.distance - b.distance || b.change.timestampMs - a.change.timestampMs);
+  if (!candidates.length) return "--";
+  if (
+    candidates.length > 1
+    && candidates[0].distance === candidates[1].distance
+    && candidates[0].change.threadId !== candidates[1].change.threadId
+  ) {
+    return "--";
+  }
+  return threadNames.get(candidates[0].change.threadId) || "--";
+}
+
 function parseCodexSessionFile(filePath) {
   const events = [];
   const rateEvents = [];
+  const fileChanges = [];
+  const fileChangesByDay = new Map();
   let badJsonLines = 0;
   let previousTotalUsage = null;
   let cwd = "";
   let model = "";
+  let threadId = "";
   let sessionTimestamp = "";
   let bytesRead = 0;
 
@@ -2291,7 +2439,7 @@ function parseCodexSessionFile(filePath) {
     text = fs.readFileSync(filePath, "utf8");
     bytesRead = Buffer.byteLength(text);
   } catch {
-    return { events, rateEvents, badJsonLines: 1, bytesRead };
+    return { events, rateEvents, fileChanges, fileChangesByDay, badJsonLines: 1, bytesRead };
   }
 
   for (const line of text.split("\n")) {
@@ -2307,6 +2455,7 @@ function parseCodexSessionFile(filePath) {
     if (entry.type === "session_meta") {
       cwd = entry.payload?.cwd || cwd;
       model = extractCodexModel(entry.payload) || model;
+      threadId = entry.payload?.parent_thread_id || entry.payload?.id || entry.payload?.session_id || threadId;
       sessionTimestamp = entry.timestamp || entry.payload?.timestamp || sessionTimestamp;
       continue;
     }
@@ -2319,6 +2468,26 @@ function parseCodexSessionFile(filePath) {
 
     if (entry.type !== "event_msg") continue;
     const payload = entry.payload || {};
+    if (payload.type === "patch_apply_end" && payload.success === true && threadId) {
+      const timestampMs = Date.parse(entry.timestamp || payload.timestamp || sessionTimestamp);
+      if (Number.isFinite(timestampMs)) {
+        for (const [changedPath, change] of Object.entries(payload.changes || {})) {
+          const changeType = change?.type === "add"
+            ? "created"
+            : change?.type === "update"
+              ? "updated"
+              : "";
+          if (changeType && path.isAbsolute(changedPath)) {
+            const fileChange = { filePath: changedPath, type: changeType, timestampMs, threadId };
+            const day = formatDate(new Date(timestampMs));
+            fileChanges.push(fileChange);
+            if (!fileChangesByDay.has(day)) fileChangesByDay.set(day, []);
+            fileChangesByDay.get(day).push(fileChange);
+          }
+        }
+      }
+      continue;
+    }
     if (payload.type !== "token_count") continue;
 
     const timestampText = entry.timestamp || payload.timestamp || sessionTimestamp;
@@ -2359,7 +2528,7 @@ function parseCodexSessionFile(filePath) {
       }
     }
   }
-  return { events, rateEvents, badJsonLines, bytesRead };
+  return { events, rateEvents, fileChanges, fileChangesByDay, badJsonLines, bytesRead };
 }
 
 function normalizeCodexTokenUsage(raw = {}) {
@@ -2947,10 +3116,13 @@ function flowSvg() {
 module.exports.__test = {
   buildCodexWeeklyQuotaViewModel,
   chooseCodexQuota,
+  collectConfirmedThreadAttributions,
   collectCodexUsage,
   getCodexWeeklyQuotaWindow,
   isCodexSessionPath,
   normalizeCodexRpcQuota,
+  matchConfirmedThread,
+  parseCodexThreadIndex,
   parseCodexSessionFile,
   readCodexQuotaRpc,
 };

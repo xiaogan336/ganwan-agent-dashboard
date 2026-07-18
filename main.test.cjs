@@ -285,3 +285,89 @@ test("session parsing skips a damaged line and continues", (t) => {
   assert.equal(parsed.events.length, 1);
   assert.equal(parsed.events[0].usage.totalTokens, 12);
 });
+
+test("session parsing records only successful apply_patch file changes", (t) => {
+  assert.equal(typeof helpers.parseCodexSessionFile, "function");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ganwan-codex-patches-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const filePath = path.join(root, "session.jsonl");
+  fs.writeFileSync(filePath, [
+    JSON.stringify({
+      timestamp: "2026-07-17T02:00:00.000Z",
+      type: "session_meta",
+      payload: { id: "child-thread", parent_thread_id: "main-thread", cwd: "/tmp/project" },
+    }),
+    JSON.stringify({
+      timestamp: "2026-07-17T02:01:00.000Z",
+      type: "event_msg",
+      payload: {
+        type: "patch_apply_end",
+        success: true,
+        changes: {
+          "/vault/03.项目/项目日志.md": { type: "update" },
+          "/vault/03.项目/新笔记.md": { type: "add" },
+        },
+      },
+    }),
+    JSON.stringify({
+      timestamp: "2026-07-17T02:02:00.000Z",
+      type: "event_msg",
+      payload: {
+        type: "patch_apply_end",
+        success: false,
+        changes: { "/vault/03.项目/不应记录.md": { type: "add" } },
+      },
+    }),
+  ].join("\n"));
+
+  const parsed = helpers.parseCodexSessionFile(filePath);
+
+  assert.deepEqual(parsed.fileChanges, [
+    {
+      filePath: "/vault/03.项目/项目日志.md",
+      type: "updated",
+      timestampMs: Date.parse("2026-07-17T02:01:00.000Z"),
+      threadId: "main-thread",
+    },
+    {
+      filePath: "/vault/03.项目/新笔记.md",
+      type: "created",
+      timestampMs: Date.parse("2026-07-17T02:01:00.000Z"),
+      threadId: "main-thread",
+    },
+  ]);
+});
+
+test("parses Codex thread names and keeps the latest valid name", () => {
+  assert.equal(typeof helpers.parseCodexThreadIndex, "function");
+  const names = helpers.parseCodexThreadIndex([
+    JSON.stringify({ id: "thread-1", thread_name: "旧名称", updated_at: "2026-07-16T00:00:00Z" }),
+    "{broken",
+    JSON.stringify({ id: "thread-1", thread_name: "仪表盘线程归属", updated_at: "2026-07-17T00:00:00Z" }),
+  ].join("\n"));
+
+  assert.equal(names.get("thread-1"), "仪表盘线程归属");
+});
+
+test("attributes a file only when path, change type, and timestamp all confirm the thread", () => {
+  assert.equal(typeof helpers.matchConfirmedThread, "function");
+  const timestampMs = Date.parse("2026-07-17T02:01:08.000Z");
+  const item = {
+    path: "03.项目/项目日志.md",
+    type: "updated",
+    timestampMs,
+  };
+  const threadNames = new Map([["thread-1", "仪表盘线程归属"]]);
+  const baseChange = {
+    filePath: "/vault/03.项目/项目日志.md",
+    type: "updated",
+    timestampMs: Date.parse("2026-07-17T02:01:00.000Z"),
+    threadId: "thread-1",
+  };
+
+  assert.equal(helpers.matchConfirmedThread(item, [baseChange], threadNames, "/vault"), "仪表盘线程归属");
+  assert.equal(helpers.matchConfirmedThread(item, [{ ...baseChange, filePath: "/vault/03.项目/其他.md" }], threadNames, "/vault"), "--");
+  assert.equal(helpers.matchConfirmedThread(item, [{ ...baseChange, type: "created" }], threadNames, "/vault"), "--");
+  assert.equal(helpers.matchConfirmedThread(item, [{ ...baseChange, timestampMs: timestampMs - 31_000 }], threadNames, "/vault"), "--");
+  assert.equal(helpers.matchConfirmedThread(item, [{ ...baseChange, threadId: "unknown" }], threadNames, "/vault"), "--");
+});

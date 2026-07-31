@@ -19,23 +19,25 @@ const CODEX_USAGE_CACHE_TTL_MS = 5_000;
 const CODEX_USAGE_FALLBACK_REFRESH_MS = 5 * 60 * 1_000;
 const CODEX_USAGE_WATCH_DEBOUNCE_MS = 1_500;
 const CODEX_USAGE_FOCUS_REFRESH_COOLDOWN_MS = 60 * 1_000;
-const CODEX_QUOTA_AUTO_REFRESH_MS = 3 * 60 * 1_000;
+const CODEX_QUOTA_AUTO_REFRESH_MS = 60 * 1_000;
 const CODEX_QUOTA_CACHE_TTL_MS = 60 * 1_000;
 const CODEX_RPC_TIMEOUT_MS = 5_000;
 const CODEX_RATE_LIMIT_STALE_MS = 30 * 60 * 1_000;
 const CODEX_FILE_ATTRIBUTION_TOLERANCE_MS = 30 * 1_000;
+const CODEX_WORKER_TIMEOUT_MS = 2 * 60 * 1_000;
 const DASHBOARD_MODEL_CACHE_TTL_MS = 30_000;
 const LIVE_DASHBOARD_REFRESH_DEBOUNCE_MS = 1_500;
 const DASHBOARD_SNAPSHOT_AUTO_REFRESH_AGE_MS = 30 * 60 * 1_000;
 const DASHBOARD_SNAPSHOT_REFRESH_CHECK_MS = 5 * 60 * 1_000;
 const DAY_MS = 24 * 60 * 60 * 1_000;
-const DEFAULT_REFRESH_SCRIPT_PATH = "/Users/xiaogan/Documents/文档处理/obsidian-dashboard-build/refresh-dashboard.sh";
+const DEFAULT_REFRESH_SCRIPT_PATH = "00.系统/首页仪表盘/refresh-dashboard-local.sh";
 const DEFAULT_SETTINGS = {
   dataPath: DEFAULT_DATA_PATH,
   configPath: DEFAULT_CONFIG_PATH,
   heatmapMode: "mtime",
   refreshScriptPath: DEFAULT_REFRESH_SCRIPT_PATH,
   codexSessionsRoot: "",
+  refreshOnStartup: true,
 };
 const RANGE_OPTIONS = [
   { id: "today", label: "今日", statKey: "updated24h", title: "活动脉冲", note: "今天", days: 1 },
@@ -1238,12 +1240,189 @@ class GanwanDrilldownModal extends Modal {
   }
 }
 
+function codexWorkerMain() {
+  const Module = require("module");
+  const originalLoad = Module._load;
+  Module._load = function load(request, parent, isMain) {
+    if (request !== "obsidian") return originalLoad.call(this, request, parent, isMain);
+    class EmptyObsidianClass {}
+    return {
+      ItemView: EmptyObsidianClass,
+      Modal: EmptyObsidianClass,
+      Notice: EmptyObsidianClass,
+      Platform: { isDesktopApp: true },
+      Plugin: EmptyObsidianClass,
+      TFile: EmptyObsidianClass,
+      normalizePath: (value) => String(value || "").replace(/\\\\/g, "/"),
+    };
+  };
+
+  const PluginClass = require(process.env.GANWAN_CODEX_PLUGIN_PATH);
+  Module._load = originalLoad;
+  const helpers = PluginClass.__test || {};
+  const fileCache = new Map();
+
+  const handleMessage = (message) => {
+    const { id, type, payload = {} } = message || {};
+    try {
+      let result;
+      if (type === "usage") {
+        result = helpers.collectCodexUsage(payload.root, payload.now, fileCache);
+      } else if (type === "attributions") {
+        const attributions = helpers.collectConfirmedThreadAttributions(
+          payload.root,
+          payload.date,
+          payload.items,
+          payload.vaultRoot,
+          fileCache
+        );
+        result = [...attributions.entries()];
+      } else {
+        throw new Error(`Unknown Codex worker task: ${type}`);
+      }
+      process.stdout.write(`${JSON.stringify({ id, result })}\n`);
+    } catch (error) {
+      process.stdout.write(`${JSON.stringify({ id, error: error?.message || String(error) })}\n`);
+    }
+  };
+
+  let inputBuffer = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    inputBuffer += chunk;
+    let newlineIndex;
+    while ((newlineIndex = inputBuffer.indexOf("\n")) >= 0) {
+      const line = inputBuffer.slice(0, newlineIndex).trim();
+      inputBuffer = inputBuffer.slice(newlineIndex + 1);
+      if (!line) continue;
+      try {
+        handleMessage(JSON.parse(line));
+      } catch (error) {
+        process.stdout.write(`${JSON.stringify({ id: null, error: error?.message || String(error) })}\n`);
+      }
+    }
+  });
+}
+
+function resolveNodeExecutable() {
+  const candidates = [
+    process.env.GANWAN_NODE_PATH,
+    path.join(os.homedir(), ".local", "bin", "node"),
+    path.join(os.homedir(), ".hermes", "node", "bin", "node"),
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+    "/usr/bin/node",
+  ].filter(Boolean);
+  return candidates.find((candidate) => fs.existsSync(candidate)) || "node";
+}
+
+function resolvePluginEntryPath(vaultBasePath, configDir, pluginId) {
+  const configRoot = path.isAbsolute(configDir)
+    ? configDir
+    : path.join(vaultBasePath, configDir || ".obsidian");
+  return path.join(configRoot, "plugins", pluginId, "main.js");
+}
+
+function createCodexWorkerBridge(pluginPath, options = {}) {
+  const spawnImpl = options.spawnImpl || spawn;
+  const timeoutMs = options.timeoutMs || CODEX_WORKER_TIMEOUT_MS;
+  const child = spawnImpl(options.executable || resolveNodeExecutable(), ["-e", `(${codexWorkerMain.toString()})()`], {
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: "1",
+      GANWAN_CODEX_PLUGIN_PATH: pluginPath,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const pending = new Map();
+  let nextId = 1;
+  let closed = false;
+  let outputBuffer = "";
+  let stderrBuffer = "";
+
+  const rejectAll = (error) => {
+    for (const request of pending.values()) {
+      clearTimeout(request.timer);
+      request.reject(error);
+    }
+    pending.clear();
+  };
+
+  const handleOutput = (line) => {
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch (_error) {
+      return;
+    }
+    const request = pending.get(message?.id);
+    if (!request) return;
+    pending.delete(message.id);
+    clearTimeout(request.timer);
+    if (message.error) request.reject(new Error(message.error));
+    else request.resolve(message.result);
+  };
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    outputBuffer += chunk;
+    let newlineIndex;
+    while ((newlineIndex = outputBuffer.indexOf("\n")) >= 0) {
+      const line = outputBuffer.slice(0, newlineIndex).trim();
+      outputBuffer = outputBuffer.slice(newlineIndex + 1);
+      if (line) handleOutput(line);
+    }
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderrBuffer = `${stderrBuffer}${chunk}`.slice(-4_000);
+  });
+  child.on("error", (error) => {
+    closed = true;
+    rejectAll(error);
+  });
+  child.on("exit", (code, signal) => {
+    closed = true;
+    if (code !== 0) {
+      const detail = stderrBuffer.trim();
+      const reason = signal ? `signal ${signal}` : `code ${code}`;
+      rejectAll(new Error(`Codex worker exited with ${reason}${detail ? `: ${detail}` : ""}`));
+    }
+  });
+
+  return {
+    transport: "child_process",
+    run(type, payload) {
+      if (closed) return Promise.reject(new Error("Codex worker is not available"));
+      const id = nextId;
+      nextId += 1;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`Codex worker timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        pending.set(id, { resolve, reject, timer });
+        child.stdin.write(`${JSON.stringify({ id, type, payload })}\n`);
+      });
+    },
+    terminate() {
+      if (closed) return Promise.resolve();
+      closed = true;
+      rejectAll(new Error("Codex worker terminated"));
+      child.stdin.end();
+      child.kill();
+      return Promise.resolve();
+    },
+  };
+}
+
 module.exports = class GanwanAgentDashboardPlugin extends Plugin {
   async onload() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
     this.codexUsageCache = null;
     this.codexUsageRefreshPromise = null;
     this.codexFileUsageCache = new Map();
+    this.codexWorkerBridge = null;
     this.codexQuotaCache = null;
     this.codexQuotaRefreshPromise = null;
     this.codexQuotaLastError = null;
@@ -1260,10 +1439,20 @@ module.exports = class GanwanAgentDashboardPlugin extends Plugin {
     this.registerVaultEvents();
     this.registerSnapshotRefreshMonitor();
     this.registerCodexMonitors();
+    this.app.workspace.onLayoutReady(() => {
+      if (this.settings.refreshOnStartup !== false) {
+        this.refreshDashboard({ silent: true }).catch(() => {});
+      }
+      this.refreshCodexQuotaInBackground({ force: true })
+        .then(() => this.refreshCodexUsageInBackground(undefined, { force: true }))
+        .catch(() => {});
+    });
     this.register(() => {
       this.clearLiveDashboardRefreshTimer();
       this.clearFullViewRefreshTimer();
       this.clearCodexWatchRefreshTimer();
+      if (this.codexWorkerBridge) this.codexWorkerBridge.terminate().catch(() => {});
+      this.codexWorkerBridge = null;
       if (this.codexSessionWatcher) this.codexSessionWatcher.close();
       this.codexSessionWatcher = null;
     });
@@ -1283,6 +1472,8 @@ module.exports = class GanwanAgentDashboardPlugin extends Plugin {
       name: "刷新仪表盘快照",
       callback: async () => {
         await this.refreshDashboard();
+        await this.refreshCodexQuotaInBackground({ force: true });
+        await this.refreshCodexUsageInBackground(undefined, { force: true });
       },
     });
   }
@@ -1347,9 +1538,10 @@ module.exports = class GanwanAgentDashboardPlugin extends Plugin {
   scheduleCodexUsageRefresh() {
     if (this.app.workspace.getLeavesOfType(VIEW_TYPE).length === 0) return;
     this.clearCodexWatchRefreshTimer();
-    this.codexWatchRefreshTimer = this.ownerWindow.setTimeout(() => {
+    this.codexWatchRefreshTimer = this.ownerWindow.setTimeout(async () => {
       this.codexWatchRefreshTimer = null;
-      this.refreshCodexUsageInBackground(undefined, { force: true });
+      await this.refreshCodexQuotaInBackground({ force: true });
+      await this.refreshCodexUsageInBackground(undefined, { force: true });
     }, CODEX_USAGE_WATCH_DEBOUNCE_MS);
   }
 
@@ -1492,6 +1684,22 @@ module.exports = class GanwanAgentDashboardPlugin extends Plugin {
     };
   }
 
+  runCodexWorkerTask(type, payload) {
+    if (!this.codexWorkerBridge) {
+      const pluginPath = resolvePluginEntryPath(
+        this.app.vault.adapter?.basePath || "",
+        this.app.vault.configDir || ".obsidian",
+        this.manifest?.id || "ganwan-agent-dashboard"
+      );
+      this.codexWorkerBridge = createCodexWorkerBridge(pluginPath);
+    }
+    return this.codexWorkerBridge.run(type, payload).catch((error) => {
+      if (this.codexWorkerBridge) this.codexWorkerBridge.terminate().catch(() => {});
+      this.codexWorkerBridge = null;
+      throw error;
+    });
+  }
+
   refreshCodexUsageInBackground(root = resolveCodexSessionsRoot(this.settings.codexSessionsRoot), options = {}) {
     if (!Platform.isDesktopApp) return Promise.resolve(this.getCachedCodexUsage(root));
     if (this.codexUsageRefreshPromise) return this.codexUsageRefreshPromise;
@@ -1499,11 +1707,12 @@ module.exports = class GanwanAgentDashboardPlugin extends Plugin {
 
     const ownerWindow = this.app.workspace.containerEl.ownerDocument.defaultView || window;
     this.codexUsageRefreshPromise = new Promise((resolve) => {
-      ownerWindow.setTimeout(() => {
+      ownerWindow.setTimeout(resolve, 0);
+    }).then(async () => {
         const generatedMs = Date.now();
         let value;
         try {
-          value = collectCodexUsage(root, generatedMs, this.codexFileUsageCache);
+          value = await this.runCodexWorkerTask("usage", { root, now: generatedMs });
           value.quota = chooseCodexQuota(this.getCachedCodexQuota(generatedMs), value.quota);
         } catch {
           value = {
@@ -1515,8 +1724,7 @@ module.exports = class GanwanAgentDashboardPlugin extends Plugin {
         }
         this.codexUsageCache = { root, generatedMs, value };
         this.refreshCodexPanels(value);
-        resolve(value);
-      }, 0);
+        return value;
     }).finally(() => {
       this.codexUsageRefreshPromise = null;
     });
@@ -1720,7 +1928,7 @@ module.exports = class GanwanAgentDashboardPlugin extends Plugin {
 
   async loadDateFileDetails(date) {
     const overview = this.getDateFileOverview(date);
-    const threads = this.getConfirmedThreadNames(date, overview.all);
+    const threads = await this.getConfirmedThreadNames(date, overview.all);
     const withThread = (item) => Object.assign({}, item, {
       thread: threads.get(dateFileMetaKey(item)) || "--",
     });
@@ -1730,18 +1938,22 @@ module.exports = class GanwanAgentDashboardPlugin extends Plugin {
     return Object.assign({}, overview, { created, updated, all, total: all.length });
   }
 
-  getConfirmedThreadNames(date, items) {
+  async getConfirmedThreadNames(date, items) {
     if (!Platform.isDesktopApp || !items.length) return new Map();
     const vaultRoot = this.app.vault.adapter?.getBasePath?.() || this.app.vault.adapter?.basePath || "";
     if (!vaultRoot) return new Map();
     const sessionsRoot = resolveCodexSessionsRoot(this.settings.codexSessionsRoot);
-    return collectConfirmedThreadAttributions(
-      sessionsRoot,
-      date,
-      items,
-      vaultRoot,
-      this.codexFileUsageCache
-    );
+    try {
+      const entries = await this.runCodexWorkerTask("attributions", {
+        root: sessionsRoot,
+        date,
+        items,
+        vaultRoot,
+      });
+      return new Map(entries);
+    } catch {
+      return new Map();
+    }
   }
 
   async withFileSummary(item) {
@@ -3118,6 +3330,7 @@ module.exports.__test = {
   chooseCodexQuota,
   collectConfirmedThreadAttributions,
   collectCodexUsage,
+  createCodexWorkerBridge,
   getCodexWeeklyQuotaWindow,
   isCodexSessionPath,
   normalizeCodexRpcQuota,
@@ -3125,4 +3338,5 @@ module.exports.__test = {
   parseCodexThreadIndex,
   parseCodexSessionFile,
   readCodexQuotaRpc,
+  resolvePluginEntryPath,
 };

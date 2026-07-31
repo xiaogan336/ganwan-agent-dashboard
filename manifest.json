@@ -1,7 +1,7 @@
 {
   "id": "ganwan-agent-dashboard",
   "name": "Ganwan agent dashboard",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "minAppVersion": "1.5.0",
   "description": "Shows a vault operations dashboard with live Codex usage and local knowledge workflow activity.",
   "author": "知野",

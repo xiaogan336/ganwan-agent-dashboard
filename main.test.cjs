@@ -371,3 +371,57 @@ test("attributes a file only when path, change type, and timestamp all confirm t
   assert.equal(helpers.matchConfirmedThread(item, [{ ...baseChange, timestampMs: timestampMs - 31_000 }], threadNames, "/vault"), "--");
   assert.equal(helpers.matchConfirmedThread(item, [{ ...baseChange, threadId: "unknown" }], threadNames, "/vault"), "--");
 });
+
+test("resolves the installed plugin entry without relying on Obsidian eval __filename", () => {
+  assert.equal(
+    helpers.resolvePluginEntryPath("/vault", ".obsidian", "ganwan-agent-dashboard"),
+    path.join("/vault", ".obsidian", "plugins", "ganwan-agent-dashboard", "main.js")
+  );
+});
+
+test("runs Codex usage collection in a child process without blocking the caller", async (t) => {
+  assert.equal(typeof helpers.createCodexWorkerBridge, "function");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ganwan-codex-worker-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dayDir = path.join(root, "2026", "07", "31");
+  fs.mkdirSync(dayDir, { recursive: true });
+  fs.writeFileSync(path.join(dayDir, "session.jsonl"), [
+    JSON.stringify({
+      timestamp: "2026-07-31T03:00:00.000Z",
+      type: "session_meta",
+      payload: { id: "worker-thread", cwd: "/tmp/worker-project" },
+    }),
+    JSON.stringify({
+      timestamp: "2026-07-31T03:01:00.000Z",
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: { last_token_usage: { input_tokens: 80, output_tokens: 20, total_tokens: 100 } },
+      },
+    }),
+  ].join("\n"));
+
+  const bridge = helpers.createCodexWorkerBridge(path.join(__dirname, "main.js"));
+  t.after(() => bridge.terminate());
+  assert.equal(bridge.transport, "child_process");
+  let callerYielded = false;
+  const scanPromise = bridge.run("usage", {
+    root,
+    now: Date.parse("2026-07-31T04:00:00.000Z"),
+  });
+  await new Promise((resolve) => setImmediate(() => {
+    callerYielded = true;
+    resolve();
+  }));
+  const result = await scanPromise;
+
+  assert.equal(callerYielded, true);
+  assert.equal(result.today.totalTokens, 100);
+  assert.equal(result.scan.filesParsed, 1);
+
+  const cachedResult = await bridge.run("usage", {
+    root,
+    now: Date.parse("2026-07-31T04:00:01.000Z"),
+  });
+  assert.equal(cachedResult.scan.cacheHits, 1);
+});

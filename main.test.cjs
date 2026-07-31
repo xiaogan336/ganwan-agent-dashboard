@@ -379,13 +379,67 @@ test("resolves the installed plugin entry without relying on Obsidian eval __fil
   );
 });
 
-test("runs Codex usage collection in a child process without blocking the caller", async (t) => {
+test("parses only appended Codex session bytes after the first scan", (t) => {
+  assert.equal(typeof helpers.parseCachedCodexSessionFile, "function");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ganwan-codex-append-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "session.jsonl");
+  const initial = [
+    JSON.stringify({
+      timestamp: "2026-07-31T03:00:00.000Z",
+      type: "session_meta",
+      payload: { id: "append-thread", cwd: "/tmp/append-project" },
+    }),
+    JSON.stringify({
+      timestamp: "2026-07-31T03:01:00.000Z",
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: { last_token_usage: { input_tokens: 80, output_tokens: 20, total_tokens: 100 } },
+      },
+    }),
+  ].join("\n") + "\n";
+  fs.writeFileSync(file, initial);
+  const cache = new Map();
+  const first = helpers.parseCachedCodexSessionFile(file, fs.statSync(file), cache);
+  assert.equal(first.events.length, 1);
+  assert.equal(first.bytesRead, Buffer.byteLength(initial));
+
+  const appended = JSON.stringify({
+    timestamp: "2026-07-31T03:02:00.000Z",
+    type: "event_msg",
+    payload: {
+      type: "token_count",
+      info: { last_token_usage: { input_tokens: 40, output_tokens: 10, total_tokens: 50 } },
+    },
+  }) + "\n";
+  fs.appendFileSync(file, appended);
+  const second = helpers.parseCachedCodexSessionFile(file, fs.statSync(file), cache);
+
+  assert.equal(second.events.length, 2);
+  assert.equal(second.bytesRead, Buffer.byteLength(appended));
+  assert.equal(second.incremental, true);
+});
+
+test("ignores a damaged persistent Codex index", (t) => {
+  assert.equal(typeof helpers.loadCodexFileIndex, "function");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ganwan-codex-index-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const indexPath = path.join(root, "index.json");
+  fs.writeFileSync(indexPath, "{damaged");
+  const cache = helpers.loadCodexFileIndex(indexPath, "/tmp/sessions");
+  assert.equal(cache.size, 0);
+});
+
+test("persists Codex file summaries across child process restarts", async (t) => {
   assert.equal(typeof helpers.createCodexWorkerBridge, "function");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ganwan-codex-worker-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const indexPath = path.join(root, "persistent-index.json");
   const dayDir = path.join(root, "2026", "07", "31");
   fs.mkdirSync(dayDir, { recursive: true });
-  fs.writeFileSync(path.join(dayDir, "session.jsonl"), [
+  const sessionFile = path.join(dayDir, "session.jsonl");
+  fs.writeFileSync(sessionFile, [
     JSON.stringify({
       timestamp: "2026-07-31T03:00:00.000Z",
       type: "session_meta",
@@ -399,10 +453,9 @@ test("runs Codex usage collection in a child process without blocking the caller
         info: { last_token_usage: { input_tokens: 80, output_tokens: 20, total_tokens: 100 } },
       },
     }),
-  ].join("\n"));
+  ].join("\n") + "\n");
 
-  const bridge = helpers.createCodexWorkerBridge(path.join(__dirname, "main.js"));
-  t.after(() => bridge.terminate());
+  const bridge = helpers.createCodexWorkerBridge(path.join(__dirname, "main.js"), { indexPath });
   assert.equal(bridge.transport, "child_process");
   let callerYielded = false;
   const scanPromise = bridge.run("usage", {
@@ -418,10 +471,34 @@ test("runs Codex usage collection in a child process without blocking the caller
   assert.equal(callerYielded, true);
   assert.equal(result.today.totalTokens, 100);
   assert.equal(result.scan.filesParsed, 1);
+  await bridge.terminate();
 
-  const cachedResult = await bridge.run("usage", {
+  const restartedBridge = helpers.createCodexWorkerBridge(path.join(__dirname, "main.js"), { indexPath });
+  t.after(() => restartedBridge.terminate());
+  const cachedResult = await restartedBridge.run("usage", {
     root,
     now: Date.parse("2026-07-31T04:00:01.000Z"),
   });
   assert.equal(cachedResult.scan.cacheHits, 1);
+  assert.equal(cachedResult.scan.filesParsed, 0);
+  assert.equal(cachedResult.scan.bytesRead, 0);
+  assert.equal(cachedResult.today.totalTokens, 100);
+  assert.equal(cachedResult.recentEvent.totalTokens, 100);
+
+  const appended = JSON.stringify({
+    timestamp: "2026-07-31T04:02:00.000Z",
+    type: "event_msg",
+    payload: {
+      type: "token_count",
+      info: { last_token_usage: { input_tokens: 40, output_tokens: 10, total_tokens: 50 } },
+    },
+  }) + "\n";
+  fs.appendFileSync(sessionFile, appended);
+  const incrementalResult = await restartedBridge.run("usage", {
+    root,
+    now: Date.parse("2026-07-31T04:03:00.000Z"),
+  });
+  assert.equal(incrementalResult.scan.filesParsed, 1);
+  assert.equal(incrementalResult.scan.bytesRead, Buffer.byteLength(appended));
+  assert.equal(incrementalResult.today.totalTokens, 150);
 });

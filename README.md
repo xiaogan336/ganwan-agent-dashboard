@@ -28,6 +28,17 @@ BRAT checks GitHub releases and can install future versions without manually cop
 
 Codex usage is intentionally device-local. Installing the same plugin on two Macs synchronizes the interface version, not each Mac's Codex session history.
 
+## Codex session index
+
+The plugin keeps a derived, device-local index at
+`~/.codex/ganwan-dashboard/session-index-v1.json`.
+
+- The first scan builds the index in a child process so Obsidian remains responsive.
+- Later plugin starts load the index instead of rereading all historical session logs.
+- Growing JSONL files are parsed from their previous byte offset; truncated or replaced files are rebuilt individually.
+- The index contains derived usage summaries and confirmed file-change metadata, not full conversation transcripts.
+- A damaged or incompatible index is ignored and rebuilt automatically.
+
 ## Commands
 
 - Open agent dashboard

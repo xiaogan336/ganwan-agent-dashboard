@@ -25,6 +25,7 @@ const CODEX_RPC_TIMEOUT_MS = 5_000;
 const CODEX_RATE_LIMIT_STALE_MS = 30 * 60 * 1_000;
 const CODEX_FILE_ATTRIBUTION_TOLERANCE_MS = 30 * 1_000;
 const CODEX_WORKER_TIMEOUT_MS = 2 * 60 * 1_000;
+const CODEX_INDEX_SCHEMA_VERSION = 1;
 const DASHBOARD_MODEL_CACHE_TTL_MS = 30_000;
 const LIVE_DASHBOARD_REFRESH_DEBOUNCE_MS = 1_500;
 const DASHBOARD_SNAPSHOT_AUTO_REFRESH_AGE_MS = 30 * 60 * 1_000;
@@ -449,10 +450,15 @@ class GanwanAgentDashboardView extends ItemView {
     const scanText = usage?.scan && Number.isFinite(usage.scan.durationMs)
       ? ` · ${usage.scan.durationMs}ms`
       : "";
+    const readMode = usage?.scan?.cacheHits > 0
+      ? usage.scan.filesParsed > 0
+        ? "增量读取"
+        : "索引读取"
+      : "本地读取";
     const meta = header.createDiv({
       cls: "ganwan-dashboard-panel-meta",
       text: usage?.available
-        ? `本地读取 ${usage.sourceRootDisplay || "~/.codex/sessions"} · 扫描于 ${usage.generatedAt}${scanText}`
+        ? `${readMode} ${usage.sourceRootDisplay || "~/.codex/sessions"} · 更新于 ${usage.generatedAt}${scanText}`
         : usage?.message || "未读取到 Codex session 数据",
     });
     if (usage?.scan) {
@@ -1260,15 +1266,31 @@ function codexWorkerMain() {
   const PluginClass = require(process.env.GANWAN_CODEX_PLUGIN_PATH);
   Module._load = originalLoad;
   const helpers = PluginClass.__test || {};
-  const fileCache = new Map();
+  const indexPath = process.env.GANWAN_CODEX_INDEX_PATH || "";
+  let indexedRoot = "";
+  let fileCache = new Map();
+
+  const ensureIndex = (root) => {
+    if (indexedRoot === root) return;
+    indexedRoot = root;
+    fileCache = helpers.loadCodexFileIndex(indexPath, root);
+  };
+
+  const persistIndex = () => {
+    if (!indexPath || !indexedRoot) return;
+    helpers.saveCodexFileIndex(indexPath, indexedRoot, fileCache);
+  };
 
   const handleMessage = (message) => {
     const { id, type, payload = {} } = message || {};
     try {
       let result;
       if (type === "usage") {
+        ensureIndex(payload.root);
         result = helpers.collectCodexUsage(payload.root, payload.now, fileCache);
+        if (result.scan?.filesParsed) persistIndex();
       } else if (type === "attributions") {
+        ensureIndex(payload.root);
         const attributions = helpers.collectConfirmedThreadAttributions(
           payload.root,
           payload.date,
@@ -1277,6 +1299,7 @@ function codexWorkerMain() {
           fileCache
         );
         result = [...attributions.entries()];
+        persistIndex();
       } else {
         throw new Error(`Unknown Codex worker task: ${type}`);
       }
@@ -1323,6 +1346,10 @@ function resolvePluginEntryPath(vaultBasePath, configDir, pluginId) {
   return path.join(configRoot, "plugins", pluginId, "main.js");
 }
 
+function resolveCodexIndexPath(sessionsRoot) {
+  return path.join(path.dirname(sessionsRoot), "ganwan-dashboard", "session-index-v1.json");
+}
+
 function createCodexWorkerBridge(pluginPath, options = {}) {
   const spawnImpl = options.spawnImpl || spawn;
   const timeoutMs = options.timeoutMs || CODEX_WORKER_TIMEOUT_MS;
@@ -1331,6 +1358,7 @@ function createCodexWorkerBridge(pluginPath, options = {}) {
       ...process.env,
       ELECTRON_RUN_AS_NODE: "1",
       GANWAN_CODEX_PLUGIN_PATH: pluginPath,
+      GANWAN_CODEX_INDEX_PATH: options.indexPath || "",
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -1383,11 +1411,9 @@ function createCodexWorkerBridge(pluginPath, options = {}) {
   });
   child.on("exit", (code, signal) => {
     closed = true;
-    if (code !== 0) {
-      const detail = stderrBuffer.trim();
-      const reason = signal ? `signal ${signal}` : `code ${code}`;
-      rejectAll(new Error(`Codex worker exited with ${reason}${detail ? `: ${detail}` : ""}`));
-    }
+    const detail = stderrBuffer.trim();
+    const reason = signal ? `signal ${signal}` : `code ${code}`;
+    rejectAll(new Error(`Codex worker exited with ${reason}${detail ? `: ${detail}` : ""}`));
   });
 
   return {
@@ -1691,7 +1717,10 @@ module.exports = class GanwanAgentDashboardPlugin extends Plugin {
         this.app.vault.configDir || ".obsidian",
         this.manifest?.id || "ganwan-agent-dashboard"
       );
-      this.codexWorkerBridge = createCodexWorkerBridge(pluginPath);
+      const sessionsRoot = payload?.root || resolveCodexSessionsRoot(this.settings.codexSessionsRoot);
+      this.codexWorkerBridge = createCodexWorkerBridge(pluginPath, {
+        indexPath: resolveCodexIndexPath(sessionsRoot),
+      });
     }
     return this.codexWorkerBridge.run(type, payload).catch((error) => {
       if (this.codexWorkerBridge) this.codexWorkerBridge.terminate().catch(() => {});
@@ -2362,6 +2391,7 @@ function collectCodexUsage(root, now = Date.now(), fileCache = null) {
   const files = walkCodexJsonl(root);
   const activeFiles = new Set(files);
   const events = [];
+  const recentEvents = [];
   const rateEvents = [];
   let badJsonLines = 0;
   let cacheHits = 0;
@@ -2384,6 +2414,7 @@ function collectCodexUsage(root, now = Date.now(), fileCache = null) {
     }
     badJsonLines += parsed.badJsonLines;
     events.push(...parsed.events);
+    if (parsed.recentEvent) recentEvents.push(parsed.recentEvent);
     rateEvents.push(...parsed.rateEvents);
   }
   pruneCodexFileCache(fileCache, activeFiles);
@@ -2412,7 +2443,7 @@ function collectCodexUsage(root, now = Date.now(), fileCache = null) {
   finishCodexTotal(last7);
   finishCodexTotal(last30);
 
-  const recentEvent = events
+  const recentEvent = recentEvents
     .slice()
     .sort((a, b) => b.timestampMs - a.timestampMs)[0];
   const daily = buildCodexDailySeries(start30, now, byDay);
@@ -2479,11 +2510,164 @@ function walkCodexJsonl(dir, out = []) {
   return out;
 }
 
+function loadCodexFileIndex(indexPath, root) {
+  if (!indexPath) return new Map();
+  try {
+    const stored = JSON.parse(fs.readFileSync(indexPath, "utf8"));
+    if (
+      stored?.schemaVersion !== CODEX_INDEX_SCHEMA_VERSION
+      || path.normalize(stored.root || "") !== path.normalize(root || "")
+      || !Array.isArray(stored.files)
+    ) {
+      return new Map();
+    }
+    const cache = new Map();
+    for (const item of stored.files) {
+      if (!item?.path || !item.parsed) continue;
+      cache.set(item.path, {
+        size: Number(item.size || 0),
+        mtimeMs: Number(item.mtimeMs || 0),
+        birthtimeMs: Number(item.birthtimeMs || 0),
+        ino: Number(item.ino || 0),
+        parsed: deserializeCodexParsedFile(item.parsed),
+      });
+    }
+    return cache;
+  } catch {
+    return new Map();
+  }
+}
+
+function saveCodexFileIndex(indexPath, root, fileCache) {
+  if (!indexPath || !fileCache) return false;
+  const directory = path.dirname(indexPath);
+  const temporaryPath = `${indexPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const files = [...fileCache.entries()].map(([filePath, item]) => ({
+      path: filePath,
+      size: Number(item.size || 0),
+      mtimeMs: Number(item.mtimeMs || 0),
+      birthtimeMs: Number(item.birthtimeMs || 0),
+      ino: Number(item.ino || 0),
+      parsed: serializeCodexParsedFile(item.parsed),
+    }));
+    const payload = JSON.stringify({
+      schemaVersion: CODEX_INDEX_SCHEMA_VERSION,
+      root,
+      generatedAt: new Date().toISOString(),
+      files,
+    });
+    fs.writeFileSync(temporaryPath, payload, { mode: 0o600 });
+    fs.renameSync(temporaryPath, indexPath);
+    fs.chmodSync(indexPath, 0o600);
+    return true;
+  } catch {
+    try {
+      fs.rmSync(temporaryPath, { force: true });
+    } catch {}
+    return false;
+  }
+}
+
+function serializeCodexParsedFile(parsed = {}) {
+  const events = parsed.events || [];
+  const recentEvent = parsed.recentEvent || events
+    .slice()
+    .sort((a, b) => b.timestampMs - a.timestampMs)[0] || null;
+  return {
+    events: compactCodexEvents(events),
+    recentEvent,
+    rateEvents: compactCodexRateEvents(parsed.rateEvents || []),
+    fileChanges: parsed.fileChanges || [],
+    badJsonLines: Number(parsed.badJsonLines || 0),
+    parserState: parsed.parserState || {},
+  };
+}
+
+function deserializeCodexParsedFile(parsed = {}) {
+  const fileChanges = Array.isArray(parsed.fileChanges) ? parsed.fileChanges : [];
+  const fileChangesByDay = new Map();
+  for (const change of fileChanges) {
+    const day = formatDate(new Date(change.timestampMs));
+    if (!fileChangesByDay.has(day)) fileChangesByDay.set(day, []);
+    fileChangesByDay.get(day).push(change);
+  }
+  return {
+    events: Array.isArray(parsed.events) ? parsed.events : [],
+    recentEvent: parsed.recentEvent || null,
+    rateEvents: Array.isArray(parsed.rateEvents) ? parsed.rateEvents : [],
+    fileChanges,
+    fileChangesByDay,
+    badJsonLines: Number(parsed.badJsonLines || 0),
+    bytesRead: 0,
+    parserState: parsed.parserState || {},
+  };
+}
+
+function compactCodexEvents(events) {
+  const buckets = new Map();
+  for (const event of events) {
+    const key = `${event.day || ""}\u0000${event.project || "unknown"}`;
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        timestampMs: Number(event.timestampMs || 0),
+        day: event.day || "",
+        project: event.project || "unknown",
+        usage: emptyCodexUsageTotal(),
+      });
+    }
+    const bucket = buckets.get(key);
+    bucket.timestampMs = Math.max(bucket.timestampMs, Number(event.timestampMs || 0));
+    addCodexUsage(bucket.usage, event.usage || {});
+  }
+  return [...buckets.values()].map((bucket) => ({
+    ...bucket,
+    usage: finishCodexTotal(bucket.usage),
+  }));
+}
+
+function compactCodexRateEvents(rateEvents) {
+  const latestByLimit = new Map();
+  for (const event of rateEvents) {
+    const key = event.limitId || "codex";
+    const current = latestByLimit.get(key);
+    if (!current || Number(event.timestampMs || 0) >= Number(current.timestampMs || 0)) {
+      latestByLimit.set(key, event);
+    }
+  }
+  return [...latestByLimit.values()];
+}
+
 function parseCachedCodexSessionFile(filePath, stat, fileCache) {
   if (fileCache) {
     const cached = fileCache.get(filePath);
     if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
       return { ...cached.parsed, bytesRead: 0, cacheHit: true };
+    }
+    const sameFile = cached && (
+      cached.ino && stat.ino
+        ? cached.ino === stat.ino
+        : cached.birthtimeMs === stat.birthtimeMs
+    );
+    const canContinue = (
+      sameFile
+      && cached.size < stat.size
+      && cached.parsed?.parserState?.endsWithNewline !== false
+    );
+    if (canContinue) {
+      const parsed = parseCodexSessionFile(filePath, {
+        startOffset: cached.size,
+        previousParsed: cached.parsed,
+      });
+      fileCache.set(filePath, {
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        birthtimeMs: stat.birthtimeMs,
+        ino: stat.ino,
+        parsed,
+      });
+      return { ...parsed, cacheHit: false, incremental: true };
     }
   }
   const parsed = parseCodexSessionFile(filePath);
@@ -2491,6 +2675,8 @@ function parseCachedCodexSessionFile(filePath, stat, fileCache) {
     fileCache.set(filePath, {
       size: stat.size,
       mtimeMs: stat.mtimeMs,
+      birthtimeMs: stat.birthtimeMs,
+      ino: stat.ino,
       parsed,
     });
   }
@@ -2633,25 +2819,44 @@ function matchConfirmedThread(
   return threadNames.get(candidates[0].change.threadId) || "--";
 }
 
-function parseCodexSessionFile(filePath) {
-  const events = [];
-  const rateEvents = [];
-  const fileChanges = [];
-  const fileChangesByDay = new Map();
-  let badJsonLines = 0;
-  let previousTotalUsage = null;
-  let cwd = "";
-  let model = "";
-  let threadId = "";
-  let sessionTimestamp = "";
+function parseCodexSessionFile(filePath, options = {}) {
+  const previous = options.previousParsed || {};
+  const events = [...(previous.events || [])];
+  const rateEvents = [...(previous.rateEvents || [])];
+  const fileChanges = [...(previous.fileChanges || [])];
+  let recentEvent = previous.recentEvent || null;
+  const fileChangesByDay = new Map(
+    [...(previous.fileChangesByDay || new Map()).entries()]
+      .map(([day, changes]) => [day, [...changes]])
+  );
+  let badJsonLines = Number(previous.badJsonLines || 0);
+  const parserState = Object.assign({
+    previousTotalUsage: null,
+    cwd: "",
+    model: "",
+    threadId: "",
+    sessionTimestamp: "",
+    endsWithNewline: true,
+  }, previous.parserState || {});
+  const startOffset = Math.max(0, Number(options.startOffset || 0));
   let bytesRead = 0;
-
   let text = "";
+
   try {
-    text = fs.readFileSync(filePath, "utf8");
-    bytesRead = Buffer.byteLength(text);
+    const chunk = readCodexSessionRange(filePath, startOffset);
+    text = chunk.text;
+    bytesRead = chunk.bytesRead;
   } catch {
-    return { events, rateEvents, fileChanges, fileChangesByDay, badJsonLines: 1, bytesRead };
+    return {
+      events,
+      rateEvents,
+      fileChanges,
+      fileChangesByDay,
+      badJsonLines: badJsonLines + 1,
+      bytesRead,
+      parserState,
+      recentEvent,
+    };
   }
 
   for (const line of text.split("\n")) {
@@ -2665,23 +2870,34 @@ function parseCodexSessionFile(filePath) {
     }
 
     if (entry.type === "session_meta") {
-      cwd = entry.payload?.cwd || cwd;
-      model = extractCodexModel(entry.payload) || model;
-      threadId = entry.payload?.parent_thread_id || entry.payload?.id || entry.payload?.session_id || threadId;
-      sessionTimestamp = entry.timestamp || entry.payload?.timestamp || sessionTimestamp;
+      parserState.cwd = entry.payload?.cwd || parserState.cwd;
+      parserState.model = extractCodexModel(entry.payload) || parserState.model;
+      parserState.threadId = (
+        entry.payload?.parent_thread_id
+        || entry.payload?.id
+        || entry.payload?.session_id
+        || parserState.threadId
+      );
+      parserState.sessionTimestamp = (
+        entry.timestamp
+        || entry.payload?.timestamp
+        || parserState.sessionTimestamp
+      );
       continue;
     }
 
     if (entry.type === "turn_context") {
-      cwd = entry.payload?.cwd || cwd;
-      model = extractCodexModel(entry.payload) || model;
+      parserState.cwd = entry.payload?.cwd || parserState.cwd;
+      parserState.model = extractCodexModel(entry.payload) || parserState.model;
       continue;
     }
 
     if (entry.type !== "event_msg") continue;
     const payload = entry.payload || {};
-    if (payload.type === "patch_apply_end" && payload.success === true && threadId) {
-      const timestampMs = Date.parse(entry.timestamp || payload.timestamp || sessionTimestamp);
+    if (payload.type === "patch_apply_end" && payload.success === true && parserState.threadId) {
+      const timestampMs = Date.parse(
+        entry.timestamp || payload.timestamp || parserState.sessionTimestamp
+      );
       if (Number.isFinite(timestampMs)) {
         for (const [changedPath, change] of Object.entries(payload.changes || {})) {
           const changeType = change?.type === "add"
@@ -2690,7 +2906,12 @@ function parseCodexSessionFile(filePath) {
               ? "updated"
               : "";
           if (changeType && path.isAbsolute(changedPath)) {
-            const fileChange = { filePath: changedPath, type: changeType, timestampMs, threadId };
+            const fileChange = {
+              filePath: changedPath,
+              type: changeType,
+              timestampMs,
+              threadId: parserState.threadId,
+            };
             const day = formatDate(new Date(timestampMs));
             fileChanges.push(fileChange);
             if (!fileChangesByDay.has(day)) fileChangesByDay.set(day, []);
@@ -2702,34 +2923,36 @@ function parseCodexSessionFile(filePath) {
     }
     if (payload.type !== "token_count") continue;
 
-    const timestampText = entry.timestamp || payload.timestamp || sessionTimestamp;
+    const timestampText = entry.timestamp || payload.timestamp || parserState.sessionTimestamp;
     const timestampMs = Date.parse(timestampText);
     if (!Number.isFinite(timestampMs)) continue;
 
     const info = payload.info || {};
-    model = extractCodexModel(info) || model;
+    parserState.model = extractCodexModel(info) || parserState.model;
     let usage = null;
     if (info.last_token_usage) {
       usage = normalizeCodexTokenUsage(info.last_token_usage);
     } else if (info.total_token_usage) {
       const current = normalizeCodexTokenUsage(info.total_token_usage);
-      usage = diffCodexUsage(current, previousTotalUsage);
+      usage = diffCodexUsage(current, parserState.previousTotalUsage);
     }
     if (info.total_token_usage) {
-      previousTotalUsage = normalizeCodexTokenUsage(info.total_token_usage);
+      parserState.previousTotalUsage = normalizeCodexTokenUsage(info.total_token_usage);
     }
     if (usage) {
       finishCodexTotal(usage);
       if (hasCodexUsage(usage)) {
-        events.push({
+        const event = {
           timestampMs,
           day: formatDate(new Date(timestampMs)),
           usage,
-          project: projectNameFromCwd(cwd),
-          cwd,
-          model,
+          project: projectNameFromCwd(parserState.cwd),
+          cwd: parserState.cwd,
+          model: parserState.model,
           file: path.basename(filePath),
-        });
+        };
+        events.push(event);
+        if (!recentEvent || event.timestampMs >= recentEvent.timestampMs) recentEvent = event;
       }
     }
 
@@ -2740,7 +2963,49 @@ function parseCodexSessionFile(filePath) {
       }
     }
   }
-  return { events, rateEvents, fileChanges, fileChangesByDay, badJsonLines, bytesRead };
+  parserState.endsWithNewline = text.endsWith("\n");
+  return {
+    events,
+    rateEvents,
+    fileChanges,
+    fileChangesByDay,
+    badJsonLines,
+    bytesRead,
+    parserState,
+    recentEvent,
+  };
+}
+
+function readCodexSessionRange(filePath, startOffset = 0) {
+  if (!startOffset) {
+    const buffer = fs.readFileSync(filePath);
+    return { text: buffer.toString("utf8"), bytesRead: buffer.length };
+  }
+  const stat = fs.statSync(filePath);
+  const length = Math.max(0, stat.size - startOffset);
+  if (!length) return { text: "", bytesRead: 0 };
+  const buffer = Buffer.allocUnsafe(length);
+  const fd = fs.openSync(filePath, "r");
+  let totalRead = 0;
+  try {
+    while (totalRead < length) {
+      const read = fs.readSync(
+        fd,
+        buffer,
+        totalRead,
+        length - totalRead,
+        startOffset + totalRead
+      );
+      if (!read) break;
+      totalRead += read;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return {
+    text: buffer.subarray(0, totalRead).toString("utf8"),
+    bytesRead: totalRead,
+  };
 }
 
 function normalizeCodexTokenUsage(raw = {}) {
@@ -3334,9 +3599,12 @@ module.exports.__test = {
   getCodexWeeklyQuotaWindow,
   isCodexSessionPath,
   normalizeCodexRpcQuota,
+  loadCodexFileIndex,
   matchConfirmedThread,
+  parseCachedCodexSessionFile,
   parseCodexThreadIndex,
   parseCodexSessionFile,
   readCodexQuotaRpc,
   resolvePluginEntryPath,
+  saveCodexFileIndex,
 };
